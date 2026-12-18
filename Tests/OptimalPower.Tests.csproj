@@ -6,5 +6,8 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../Source/Core/PowerControlConfig.cs" Link="Core/PowerControlConfig.cs" />
+    <Compile Include="../Source/Core/PowerNetSnapshot.cs" Link="Core/PowerNetSnapshot.cs" />
+    <Compile Include="../Source/Core/PowerGridDecision.cs" Link="Core/PowerGridDecision.cs" />
+    <Compile Include="../Source/Core/PowerGridEvaluator.cs" Link="Core/PowerGridEvaluator.cs" />
   </ItemGroup>
 </Project>
