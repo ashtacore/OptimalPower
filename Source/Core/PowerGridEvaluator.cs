@@ -32,6 +32,7 @@ public static class PowerGridEvaluator
         var decisions = new GeneratorDecision[generators.Length];
         int managedCount = 0;
         double activeWantedWatts = 0d;
+        double pendingRefuelWatts = 0d;
         for (int index = 0; index < generators.Length; index++)
         {
             ManagedGeneratorSnapshot generator = generators[index];
@@ -52,7 +53,11 @@ public static class PowerGridEvaluator
                 managedCount++;
                 if (generator.WantSwitchOn)
                 {
-                    activeWantedWatts += NonNegative(generator.RatedOutputWatts);
+                    activeWantedWatts += NonNegative(generator.AvailableOutputWatts);
+                    if (generator.NeedsSwitchOnToRefuel)
+                    {
+                        pendingRefuelWatts += NonNegative(generator.RatedOutputWatts);
+                    }
                 }
             }
         }
@@ -172,26 +177,16 @@ public static class PowerGridEvaluator
             for (int index = 0; index < generators.Length; index++)
             {
                 ManagedGeneratorSnapshot generator = generators[index];
-                float output = NonNegative(generator.RatedOutputWatts);
+                float output = NonNegative(generator.AvailableOutputWatts);
                 if (!decisions[index].ShouldManage || generator.WantSwitchOn || output == 0f)
                 {
                     continue;
                 }
 
-                int remainingTicks = RemainingCooldownTicks(generator, snapshot.CurrentTick, cooldownTicks);
-                if (remainingTicks > 0)
+                if (StartupCooldownApplies(generator))
                 {
-                    // Stored energy is measured in watt-days.
-                    double cooldownDrain = currentNetDeficit * remainingTicks / (TicksPerHour * (double)HoursPerDay);
-                    bool bypassCooldown = hasBatteries
-                        ? lowBattery || snapshot.IsEclipseActive ||
-                            (currentNetDeficit > 0d && cooldownDrain >= reserveHeadroom)
-                        : immediateBrownout;
-                    if (!bypassCooldown)
-                    {
-                        (cooling ??= []).Add(index);
-                        continue;
-                    }
+                    (cooling ??= []).Add(index);
+                    continue;
                 }
 
                 candidates.Add(new(index, candidates.Count, output, Priority(generator)));
@@ -210,7 +205,58 @@ public static class PowerGridEvaluator
                 foreach (int index in cooling)
                 {
                     HoldByCooldown(index);
+                    shortfall -= NonNegative(generators[index].AvailableOutputWatts);
                 }
+            }
+
+            // Pending empty generators only count toward the refueling plan.
+            double remainingShortfall = shortfall - pendingRefuelWatts;
+            if (remainingShortfall <= 0d)
+            {
+                return;
+            }
+
+            candidates.Clear();
+            for (int index = 0; index < generators.Length; index++)
+            {
+                ManagedGeneratorSnapshot generator = generators[index];
+                float output = NonNegative(generator.RatedOutputWatts);
+                if (!decisions[index].ShouldManage || generator.WantSwitchOn || !generator.NeedsSwitchOnToRefuel ||
+                    output == 0f)
+                {
+                    continue;
+                }
+
+                if (StartupCooldownApplies(generator))
+                {
+                    HoldByCooldown(index);
+                }
+                else
+                {
+                    candidates.Add(new(index, candidates.Count, output, Priority(generator)));
+                }
+            }
+
+            count = SelectGenerators(candidates, remainingShortfall);
+            for (int index = 0; index < count; index++)
+            {
+                RequestChange(candidates[index].Index, true, "Switch on for refueling");
+            }
+
+            bool StartupCooldownApplies(ManagedGeneratorSnapshot generator)
+            {
+                int remainingTicks = RemainingCooldownTicks(generator, snapshot.CurrentTick, cooldownTicks);
+                if (remainingTicks == 0)
+                {
+                    return false;
+                }
+
+                // Stored energy is measured in watt-days.
+                double cooldownDrain = currentNetDeficit * remainingTicks / (TicksPerHour * (double)HoursPerDay);
+                return hasBatteries
+                    ? !lowBattery && !snapshot.IsEclipseActive &&
+                        (currentNetDeficit <= 0d || cooldownDrain < reserveHeadroom)
+                    : !immediateBrownout;
             }
         }
 
@@ -221,12 +267,12 @@ public static class PowerGridEvaluator
             for (int index = 0; index < generators.Length; index++)
             {
                 ManagedGeneratorSnapshot generator = generators[index];
-                if (!decisions[index].ShouldManage || !generator.WantSwitchOn)
+                if (!decisions[index].ShouldManage || !generator.WantSwitchOn || generator.NeedsSwitchOnToRefuel)
                 {
                     continue;
                 }
 
-                float output = NonNegative(generator.RatedOutputWatts);
+                float output = NonNegative(generator.AvailableOutputWatts);
                 if (RemainingCooldownTicks(generator, snapshot.CurrentTick, cooldownTicks) > 0)
                 {
                     fixedWatts += output;
