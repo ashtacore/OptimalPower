@@ -14,7 +14,24 @@ internal static class Program
             ReplacesNonFiniteValues,
             EnforcesBatteryHysteresis,
             ReplacesUndefinedEnums,
-            PreservesValidCustomSettings
+            PreservesValidCustomSettings,
+            PowerGridEvaluatorTests.BatteryHysteresisUsesInclusiveThresholds,
+            PowerGridEvaluatorTests.ShutdownKeepsEnoughCapacityInPriorityOrder,
+            PowerGridEvaluatorTests.StartupPrefersCheaperGenerators,
+            PowerGridEvaluatorTests.SmartForecastStartsOnlyWhenReserveIsThreatened,
+            PowerGridEvaluatorTests.SmartForecastAccountsForBatteryChargeEfficiency,
+            PowerGridEvaluatorTests.AlwaysOnAtNightStartsEvenWithFullNightReserve,
+            PowerGridEvaluatorTests.BatteryThresholdOnlySkipsSunsetStartup,
+            PowerGridEvaluatorTests.WindSmoothingPreventsShutdownOnBriefSpike,
+            PowerGridEvaluatorTests.CooldownHoldsSurplusShutdownUntilExpiry,
+            PowerGridEvaluatorTests.SmartForecastRespectsCooldownUntilCurrentDeficit,
+            PowerGridEvaluatorTests.LowBatteryBypassesStartupCooldown,
+            PowerGridEvaluatorTests.NoBatteryGridMaintainsSurplusBuffer,
+            PowerGridEvaluatorTests.NoBatteryGridCanPreStartWithinLeadWindow,
+            PowerGridEvaluatorTests.EclipseStartsGeneratorsImmediately,
+            PowerGridEvaluatorTests.SolarFlarePreservesPendingFlickRequests,
+            PowerGridEvaluatorTests.ExcludedGeneratorsRetainPlayerIntent,
+            PowerGridEvaluatorTests.InvalidPowerInputsDoNotHideAnUnbufferedDeficit
         ];
 
         int failures = 0;
@@ -162,7 +179,7 @@ internal static class Program
         Equal(config, config.Normalized(), "Valid custom settings");
     }
 
-    private static void Equal<T>(T expected, T actual, string context)
+    internal static void Equal<T>(T expected, T actual, string context)
     {
         if (!EqualityComparer<T>.Default.Equals(expected, actual))
         {
