@@ -16,6 +16,7 @@ public sealed record ManagedGeneratorSnapshot
     public float RatedOutputWatts { get; init; }
     // An empty generator awaiting auto-refueling contributes zero available watts.
     public bool NeedsSwitchOnToRefuel { get; init; }
+    public float AvailableOutputWatts => NeedsSwitchOnToRefuel ? 0f : RatedOutputWatts;
     // Higher scores shut down first and start last.
     public float PriorityScore { get; init; }
     public bool SwitchIsOn { get; init; }

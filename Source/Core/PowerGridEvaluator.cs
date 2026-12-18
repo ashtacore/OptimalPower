@@ -32,6 +32,7 @@ public static class PowerGridEvaluator
         var decisions = new GeneratorDecision[generators.Length];
         int managedCount = 0;
         double activeWantedWatts = 0d;
+        double pendingRefuelWatts = 0d;
         for (int index = 0; index < generators.Length; index++)
         {
             ManagedGeneratorSnapshot generator = generators[index];
@@ -52,7 +53,11 @@ public static class PowerGridEvaluator
                 managedCount++;
                 if (generator.WantSwitchOn)
                 {
-                    activeWantedWatts += NonNegative(generator.RatedOutputWatts);
+                    activeWantedWatts += NonNegative(generator.AvailableOutputWatts);
+                    if (generator.NeedsSwitchOnToRefuel)
+                    {
+                        pendingRefuelWatts += NonNegative(generator.RatedOutputWatts);
+                    }
                 }
             }
         }
@@ -172,9 +177,8 @@ public static class PowerGridEvaluator
             for (int index = 0; index < generators.Length; index++)
             {
                 ManagedGeneratorSnapshot generator = generators[index];
-                float output = NonNegative(generator.RatedOutputWatts);
-                if (!decisions[index].ShouldManage || generator.WantSwitchOn ||
-                    output == 0f || generator.NeedsSwitchOnToRefuel)
+                float output = NonNegative(generator.AvailableOutputWatts);
+                if (!decisions[index].ShouldManage || generator.WantSwitchOn || output == 0f)
                 {
                     continue;
                 }
@@ -201,19 +205,24 @@ public static class PowerGridEvaluator
                 foreach (int index in cooling)
                 {
                     HoldByCooldown(index);
-                    shortfall -= NonNegative(generators[index].RatedOutputWatts);
+                    shortfall -= NonNegative(generators[index].AvailableOutputWatts);
                 }
             }
 
-            if (shortfall <= 0d)
+            // Pending empty generators only count toward the refueling plan.
+            double remainingShortfall = shortfall - pendingRefuelWatts;
+            if (remainingShortfall <= 0d)
             {
                 return;
             }
 
+            candidates.Clear();
             for (int index = 0; index < generators.Length; index++)
             {
                 ManagedGeneratorSnapshot generator = generators[index];
-                if (!decisions[index].ShouldManage || generator.WantSwitchOn || !generator.NeedsSwitchOnToRefuel)
+                float output = NonNegative(generator.RatedOutputWatts);
+                if (!decisions[index].ShouldManage || generator.WantSwitchOn || !generator.NeedsSwitchOnToRefuel ||
+                    output == 0f)
                 {
                     continue;
                 }
@@ -224,8 +233,14 @@ public static class PowerGridEvaluator
                 }
                 else
                 {
-                    RequestChange(index, true, "Switch on for refueling");
+                    candidates.Add(new(index, candidates.Count, output, Priority(generator)));
                 }
+            }
+
+            count = SelectGenerators(candidates, remainingShortfall);
+            for (int index = 0; index < count; index++)
+            {
+                RequestChange(candidates[index].Index, true, "Switch on for refueling");
             }
 
             bool StartupCooldownApplies(ManagedGeneratorSnapshot generator)
@@ -257,7 +272,7 @@ public static class PowerGridEvaluator
                     continue;
                 }
 
-                float output = NonNegative(generator.RatedOutputWatts);
+                float output = NonNegative(generator.AvailableOutputWatts);
                 if (RemainingCooldownTicks(generator, snapshot.CurrentTick, cooldownTicks) > 0)
                 {
                     fixedWatts += output;

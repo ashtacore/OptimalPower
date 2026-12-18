@@ -72,7 +72,7 @@ public static class PowerNetSnapshotMapper
                 (generators ??= []).Add(new ManagedGeneratorSnapshot
                 {
                     ThingId = thingId,
-                    RatedOutputWatts = canProducePower ? ratedOutputWatts : 0f,
+                    RatedOutputWatts = ratedOutputWatts,
                     NeedsSwitchOnToRefuel = needsSwitchOnToRefuel,
                     PriorityScore = priorityScore,
                     SwitchIsOn = flickable.SwitchIsOn,
@@ -175,9 +175,24 @@ public static class PowerNetSnapshotMapper
                 continue;
             }
 
-            float lerpFactor = condition.SkyTargetLerpFactor(map);
-            for (int index = 0; index < glow.Length && firstSampleOffset + index * sampleInterval < ticksLeft; index++)
+            // These conditions use a fixed peak intensity with vanilla's linear transition.
+            float? peakLerpFactor = condition switch
             {
+                GameCondition_VolcanicWinter => 0.3f,
+                GameCondition_NoSunlight => 1f,
+                _ => null
+            };
+            float currentLerpFactor = peakLerpFactor ?? condition.SkyTargetLerpFactor(map);
+            float ticksPassed = condition.TicksPassed;
+            int transitionTicks = condition.TransitionTicks;
+            for (int index = 0, offsetTicks = firstSampleOffset;
+                index < glow.Length && offsetTicks < ticksLeft;
+                index++, offsetTicks += sampleInterval)
+            {
+                float lerpFactor = peakLerpFactor is float peak
+                    ? GameConditionUtility.LerpInOutValue(ticksPassed + offsetTicks, ticksLeft - offsetTicks,
+                        transitionTicks, peak)
+                    : currentLerpFactor;
                 glow[index] = Mathf.Lerp(glow[index], Mathf.Min(glow[index], target.glow), lerpFactor);
             }
         }

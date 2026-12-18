@@ -55,7 +55,7 @@ internal static class PowerGridEvaluatorTests
 
     internal static void EmptyGeneratorDoesNotDisplaceFueledBackup()
     {
-        var empty = Generator(1, true) with { RatedOutputWatts = 0f, NeedsSwitchOnToRefuel = true };
+        var empty = Generator(1, true) with { NeedsSwitchOnToRefuel = true };
         var snapshot = BatteryGrid(30f) with { DemandWatts = 750f, Generators = [empty, Generator(2, false)] };
         Equal("2", ChangedIds(Evaluate(snapshot)), "An empty generator requested on cannot cover the load");
 
@@ -68,15 +68,35 @@ internal static class PowerGridEvaluatorTests
             "Request refueling when the fueled backup leaves an unmet deficit");
     }
 
+    internal static void StartupStagesEmptyGeneratorsForRefueling()
+    {
+        var preferred = Generator(3, false, 1f) with { NeedsSwitchOnToRefuel = true };
+        var other = Generator(2, false, 2f) with { NeedsSwitchOnToRefuel = true };
+        var fueled = Generator(1, true);
+        var snapshot = BatteryGrid(30f) with
+        {
+            DemandWatts = 1400f,
+            Generators = [other, preferred, fueled]
+        };
+
+        var request = Evaluate(snapshot).GeneratorDecisions.Single(decision => decision.ShouldChange);
+        Equal(preferred.ThingId, request.ThingId, "Only the preferred empty generator is needed for the 600 W shortfall");
+        Equal(true, request.DesiredSwitchOn, "The preferred generator is switched on for refueling");
+        Equal("", ChangedIds(Evaluate(snapshot with
+        {
+            Generators = [other, preferred with { WantSwitchOn = true }, fueled]
+        })), "The pending refuel request covers the recovery plan on the next evaluation");
+    }
+
     internal static void EmptyGeneratorCanFinishRefuelingWhenSurplusReturns()
     {
-        var generator = Generator(1, true) with { RatedOutputWatts = 0f, NeedsSwitchOnToRefuel = true };
+        var generator = Generator(1, true) with { NeedsSwitchOnToRefuel = true };
         var snapshot = BatteryGrid(80f) with { BaseloadWatts = 1500f, Generators = [generator] };
         AssertRequest(Evaluate(snapshot), true, false, GridDecisionReason.SurplusMet);
 
         snapshot = snapshot with
         {
-            Generators = [generator with { RatedOutputWatts = 1000f, NeedsSwitchOnToRefuel = false }]
+            Generators = [generator with { NeedsSwitchOnToRefuel = false }]
         };
         AssertRequest(Evaluate(snapshot), false, true, GridDecisionReason.SurplusShuttingDown);
     }

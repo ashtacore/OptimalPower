@@ -19,6 +19,7 @@ internal static class Program
             PowerGridEvaluatorTests.ShutdownKeepsEnoughCapacityInPriorityOrder,
             PowerGridEvaluatorTests.StartupPrefersCheaperGenerators,
             PowerGridEvaluatorTests.EmptyGeneratorDoesNotDisplaceFueledBackup,
+            PowerGridEvaluatorTests.StartupStagesEmptyGeneratorsForRefueling,
             PowerGridEvaluatorTests.EmptyGeneratorCanFinishRefuelingWhenSurplusReturns,
             PowerGridEvaluatorTests.StartupMinimizesGeneratorCountWithMixedRatings,
             PowerGridEvaluatorTests.ShutdownMinimizesGeneratorCountWithMixedRatings,
