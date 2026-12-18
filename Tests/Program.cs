@@ -20,6 +20,8 @@ internal static class Program
             PowerGridEvaluatorTests.StartupPrefersCheaperGenerators,
             PowerGridEvaluatorTests.StartupMinimizesGeneratorCountWithMixedRatings,
             PowerGridEvaluatorTests.ShutdownMinimizesGeneratorCountWithMixedRatings,
+            PowerGridEvaluatorTests.StartupPrefersViablePriorityAcrossSelectionLimit,
+            PowerGridEvaluatorTests.ShutdownPrefersViablePriorityAcrossSelectionLimit,
             PowerGridEvaluatorTests.SmartForecastStartsOnlyWhenReserveIsThreatened,
             PowerGridEvaluatorTests.SmartForecastAccountsForBatteryChargeEfficiency,
             PowerGridEvaluatorTests.AlwaysOnAtNightStartsEvenWithFullNightReserve,

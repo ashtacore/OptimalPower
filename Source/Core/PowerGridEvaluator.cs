@@ -94,7 +94,7 @@ public static class PowerGridEvaluator
                 }
             }
             else if (config.NightStrategy == NightStrategy.SmartForecast &&
-                (leadSupply < demand || actualNonManagedWatts < demand) &&
+                minimumLeadSolar.HasValue && leadSupply < demand &&
                 ForecastReachesReserve(snapshot, config.BatteryTurnOnPct, capacity, steadySupply - demand))
             {
                 forecastRequiredWatts = demand - leadSupply;
@@ -299,9 +299,14 @@ public static class PowerGridEvaluator
             watts += candidates[count++].Watts;
         }
 
-        if (candidates.Count > ExactSelectionLimit || count == candidates.Count ||
-            candidates[0].Watts == candidates[^1].Watts)
+        if (count == candidates.Count || candidates[0].Watts == candidates[^1].Watts)
         {
+            return count;
+        }
+
+        if (candidates.Count > ExactSelectionLimit)
+        {
+            SelectByFeasiblePriority(candidates, count, requiredWatts);
             return count;
         }
 
@@ -353,6 +358,62 @@ public static class PowerGridEvaluator
             Search(index + 1, remaining - 1, selectedWatts + candidate.Watts,
                 priority + candidate.Priority, mask | IdBit(candidate));
             Search(index + 1, remaining, selectedWatts, priority, mask);
+        }
+    }
+
+    private static void SelectByFeasiblePriority(List<GeneratorCandidate> candidates, int count, double requiredWatts)
+    {
+        var preferenceOrder = Enumerable.Range(0, candidates.Count)
+            .OrderBy(index => candidates[index].Priority)
+            .ThenBy(index => candidates[index].IdOrder)
+            .ToArray();
+        var selected = new bool[candidates.Count];
+        double selectedWatts = 0d;
+        for (int slot = 0; slot < count; slot++)
+        {
+            int slotsAfter = count - slot - 1;
+            double topOtherWatts = 0d;
+            int lastTopIndex = 0;
+            while (true)
+            {
+                if (!selected[lastTopIndex])
+                {
+                    if (slotsAfter == 0)
+                    {
+                        break;
+                    }
+
+                    topOtherWatts += candidates[lastTopIndex].Watts;
+                    slotsAfter--;
+                }
+
+                lastTopIndex++;
+            }
+
+            // The candidates are ordered by output. Picking any of the strongest remaining units
+            // can complete that strongest set. Any other pick must replace its weakest unit.
+            foreach (int index in preferenceOrder)
+            {
+                if (selected[index] ||
+                    (index > lastTopIndex && selectedWatts + topOtherWatts + candidates[index].Watts < requiredWatts))
+                {
+                    continue;
+                }
+
+                selected[index] = true;
+                selectedWatts += candidates[index].Watts;
+                break;
+            }
+        }
+
+        int next = 0;
+        for (int index = 0; index < candidates.Count; index++)
+        {
+            if (selected[index])
+            {
+                (candidates[next], candidates[index]) = (candidates[index], candidates[next]);
+                next++;
+            }
         }
     }
 

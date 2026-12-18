@@ -84,6 +84,44 @@ internal static class PowerGridEvaluatorTests
         Equal("1,2", ChangedIds(Evaluate(snapshot)), "The single 1,000 W generator stays requested on");
     }
 
+    internal static void StartupPrefersViablePriorityAcrossSelectionLimit()
+    {
+        foreach (int count in new[] { 16, 17 })
+        {
+            var snapshot = BatteryGrid(30f) with
+            {
+                DemandWatts = 800f,
+                Generators = MixedRatingsAtSelectionLimit(count, false)
+            };
+            Equal("2", ChangedIds(Evaluate(snapshot)), $"With {count} candidates, start the preferred 1,000 W unit");
+            Equal("1,2", ChangedIds(Evaluate(snapshot with { DemandWatts = 1900f })),
+                $"With {count} candidates, add the 1,200 W unit when two 1,000 W units cannot cover the target");
+        }
+    }
+
+    internal static void ShutdownPrefersViablePriorityAcrossSelectionLimit()
+    {
+        foreach (int count in new[] { 16, 17 })
+        {
+            var snapshot = BatteryGrid(80f) with
+            {
+                DemandWatts = 800f,
+                Generators = MixedRatingsAtSelectionLimit(count, true)
+            };
+            var result = Evaluate(snapshot);
+            Equal(2, result.GeneratorDecisions.Single(decision => decision.DesiredSwitchOn).ThingId,
+                $"With {count} candidates, keep only the preferred 1,000 W unit");
+            Equal(true, result.GeneratorDecisions.Single(decision => decision.ThingId == 1).ShouldChange,
+                $"With {count} candidates, request shutdown of the 1,200 W unit");
+        }
+    }
+
+    private static ManagedGeneratorSnapshot[] MixedRatingsAtSelectionLimit(int count, bool on)
+        => Enumerable.Range(2, count - 1)
+            .Select(id => Generator(id, on, 1f))
+            .Prepend(Generator(1, on, 5f) with { RatedOutputWatts = 1200f })
+            .ToArray();
+
     internal static void SmartForecastStartsOnlyWhenReserveIsThreatened()
     {
         var snapshot = SunsetGrid(90f);
@@ -91,12 +129,23 @@ internal static class PowerGridEvaluatorTests
         AssertRequest(Evaluate(snapshot with { BatteryStoredWattDays = 550f }),
             true, true, GridDecisionReason.SunsetForecastDeficit);
 
-        var outsideLead = snapshot with
+        var outsideLead = SunsetGrid(55f) with
         {
-            BatteryStoredWattDays = 550f,
-            SolarForecast = [new(1f, 1200f), new(3f, 0f), new(12f, 0f)]
+            CurrentSolarWatts = 999f,
+            SolarForecast = Enumerable.Range(1, 16)
+                .Select(hour => new SolarForecastSample(hour, hour <= 5 ? 1200f : 0f))
+                .ToArray()
         };
         AssertRequest(Evaluate(outsideLead), false, false, GridDecisionReason.SurplusMet);
+
+        var withinLead = outsideLead with
+        {
+            SolarForecast = outsideLead.SolarForecast
+                .Where(sample => sample.HoursAhead > 4f)
+                .Select(sample => sample with { HoursAhead = sample.HoursAhead - 4f })
+                .ToArray()
+        };
+        AssertRequest(Evaluate(withinLead), true, true, GridDecisionReason.SunsetForecastDeficit);
     }
 
     internal static void AlwaysOnAtNightStartsEvenWithFullNightReserve()
