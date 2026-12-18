@@ -15,7 +15,8 @@ public static class GeneratorEligibility
         flickable = thing.TryGetComp<CompFlickable>();
         ratedOutputWatts = powerPlant is null ? 0f : -powerPlant.Props.PowerConsumption;
         priorityScore = 0f;
-        if (powerPlant is null || flickable is null || !(ratedOutputWatts > 0f))
+        if (powerPlant is null || flickable is null || !(ratedOutputWatts > 0f) ||
+            thing.Faction is not { } faction || faction != Faction.OfPlayer)
         {
             return false;
         }
@@ -37,4 +38,22 @@ public static class GeneratorEligibility
 
     public static bool IsOperationalForAutomation(ThingWithComps thing)
         => thing.TryGetComp<CompBreakdownable>()?.BrokenDown != true;
+
+    internal static bool CanProducePower(ThingWithComps thing, out bool needsSwitchOnToRefuel)
+    {
+        needsSwitchOnToRefuel = false;
+        if (!IsOperationalForAutomation(thing) ||
+            thing.TryGetComp<CompToxifier>() is { CanPolluteNow: false })
+        {
+            return false;
+        }
+
+        if (thing.TryGetComp<CompRefuelable>() is { HasFuel: false } refuelable)
+        {
+            needsSwitchOnToRefuel = refuelable.allowAutoRefuel;
+            return false;
+        }
+
+        return true;
+    }
 }

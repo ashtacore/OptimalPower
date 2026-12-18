@@ -53,6 +53,34 @@ internal static class PowerGridEvaluatorTests
         Equal("2,8", ChangedIds(Evaluate(snapshot)), "Cheapest two requests satisfy demand, with ascending ID on a tie");
     }
 
+    internal static void EmptyGeneratorDoesNotDisplaceFueledBackup()
+    {
+        var empty = Generator(1, true) with { RatedOutputWatts = 0f, NeedsSwitchOnToRefuel = true };
+        var snapshot = BatteryGrid(30f) with { DemandWatts = 750f, Generators = [empty, Generator(2, false)] };
+        Equal("2", ChangedIds(Evaluate(snapshot)), "An empty generator requested on cannot cover the load");
+
+        snapshot = snapshot with
+        {
+            Generators = [empty with { SwitchIsOn = false, WantSwitchOn = false }, Generator(2, false)]
+        };
+        Equal("2", ChangedIds(Evaluate(snapshot)), "The fueled backup meets the target without a refuel request");
+        Equal("1,2", ChangedIds(Evaluate(snapshot with { DemandWatts = 1500f })),
+            "Request refueling when the fueled backup leaves an unmet deficit");
+    }
+
+    internal static void EmptyGeneratorCanFinishRefuelingWhenSurplusReturns()
+    {
+        var generator = Generator(1, true) with { RatedOutputWatts = 0f, NeedsSwitchOnToRefuel = true };
+        var snapshot = BatteryGrid(80f) with { BaseloadWatts = 1500f, Generators = [generator] };
+        AssertRequest(Evaluate(snapshot), true, false, GridDecisionReason.SurplusMet);
+
+        snapshot = snapshot with
+        {
+            Generators = [generator with { RatedOutputWatts = 1000f, NeedsSwitchOnToRefuel = false }]
+        };
+        AssertRequest(Evaluate(snapshot), false, true, GridDecisionReason.SurplusShuttingDown);
+    }
+
     internal static void StartupMinimizesGeneratorCountWithMixedRatings()
     {
         var snapshot = BatteryGrid(30f) with

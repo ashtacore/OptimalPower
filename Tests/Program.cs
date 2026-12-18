@@ -18,6 +18,8 @@ internal static class Program
             PowerGridEvaluatorTests.BatteryHysteresisUsesInclusiveThresholds,
             PowerGridEvaluatorTests.ShutdownKeepsEnoughCapacityInPriorityOrder,
             PowerGridEvaluatorTests.StartupPrefersCheaperGenerators,
+            PowerGridEvaluatorTests.EmptyGeneratorDoesNotDisplaceFueledBackup,
+            PowerGridEvaluatorTests.EmptyGeneratorCanFinishRefuelingWhenSurplusReturns,
             PowerGridEvaluatorTests.StartupMinimizesGeneratorCountWithMixedRatings,
             PowerGridEvaluatorTests.ShutdownMinimizesGeneratorCountWithMixedRatings,
             PowerGridEvaluatorTests.StartupPrefersViablePriorityAcrossSelectionLimit,

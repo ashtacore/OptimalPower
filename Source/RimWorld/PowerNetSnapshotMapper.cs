@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using OptimalPower.Core;
 using RimWorld;
+using UnityEngine;
 using Verse;
 
 namespace OptimalPower.RimWorldAdapter;
@@ -12,11 +13,12 @@ public static class PowerNetSnapshotMapper
         float? smoothedWindWatts, Func<int, bool> isAutoManageEnabled, Func<int, bool> isManualOverrideActive,
         Func<int, int> getLastToggleTick)
         => BuildSnapshot(map, net, config, smoothedWindWatts, isAutoManageEnabled, isManualOverrideActive,
-            getLastToggleTick, null);
+            getLastToggleTick, [], null);
 
     internal static PowerNetSnapshot BuildSnapshot(Map map, PowerNet net, PowerControlConfig config,
         float? smoothedWindWatts, Func<int, bool> isAutoManageEnabled, Func<int, bool> isManualOverrideActive,
-        Func<int, int> getLastToggleTick, Dictionary<int, CompFlickable>? flickables)
+        Func<int, int> getLastToggleTick, List<GameCondition> activeConditions,
+        Dictionary<int, CompFlickable>? flickables)
     {
         float demandWatts = 0f;
         float baseloadWatts = 0f;
@@ -30,7 +32,12 @@ public static class PowerNetSnapshotMapper
             float output = comp.PowerOutput;
             if (output < 0f)
             {
-                demandWatts -= output;
+                // Vanilla's power-on intent includes flick switches, schedules and automatic controls.
+                if (comp.PowerOn || (FlickUtility.WantsToBeOn(comp.parent) &&
+                    GeneratorEligibility.IsOperationalForAutomation(comp.parent)))
+                {
+                    demandWatts -= output;
+                }
             }
             else if (comp is CompPowerPlantSolar solar)
             {
@@ -54,7 +61,8 @@ public static class PowerNetSnapshotMapper
                     flickables[thingId] = flickable;
                 }
 
-                if (!GeneratorEligibility.IsOperationalForAutomation(comp.parent))
+                bool canProducePower = GeneratorEligibility.CanProducePower(comp.parent, out bool needsSwitchOnToRefuel);
+                if (!canProducePower && !needsSwitchOnToRefuel)
                 {
                     continue;
                 }
@@ -64,7 +72,8 @@ public static class PowerNetSnapshotMapper
                 (generators ??= []).Add(new ManagedGeneratorSnapshot
                 {
                     ThingId = thingId,
-                    RatedOutputWatts = ratedOutputWatts,
+                    RatedOutputWatts = canProducePower ? ratedOutputWatts : 0f,
+                    NeedsSwitchOnToRefuel = needsSwitchOnToRefuel,
                     PriorityScore = priorityScore,
                     SwitchIsOn = flickable.SwitchIsOn,
                     WantSwitchOn = FlickController.GetWantSwitchOn(flickable),
@@ -73,12 +82,12 @@ public static class PowerNetSnapshotMapper
                     LastToggleTick = getLastToggleTick(thingId)
                 });
 
-                if (!autoEnabled || manualOverride)
+                if (canProducePower && comp.PowerOn && (!autoEnabled || manualOverride))
                 {
                     baseloadWatts += MathF.Max(0f, output);
                 }
             }
-            else
+            else if (comp.PowerOn)
             {
                 baseloadWatts += MathF.Max(0f, output);
             }
@@ -89,6 +98,11 @@ public static class PowerNetSnapshotMapper
         float weightedEfficiency = 0f;
         foreach (CompPowerBattery battery in net.batteryComps)
         {
+            if (battery.StunnedByEMP || !GeneratorEligibility.IsOperationalForAutomation(battery.parent))
+            {
+                continue;
+            }
+
             float capacity = battery.Props.storedEnergyMax;
             batteryStored += battery.StoredEnergy;
             batteryCapacity += capacity;
@@ -106,8 +120,8 @@ public static class PowerNetSnapshotMapper
             CurrentSolarWatts = currentSolarWatts,
             CurrentWindWatts = currentWindWatts,
             SmoothedWindWatts = smoothedWindWatts,
-            SolarForecast = BuildSolarForecast(map, solarMaxEffectiveWatts, eclipse, tickManager.TicksAbs),
-            HasBatteries = net.batteryComps.Count > 0,
+            SolarForecast = BuildSolarForecast(map, solarMaxEffectiveWatts, tickManager.TicksAbs, activeConditions),
+            HasBatteries = batteryCapacity > 0f,
             BatteryStoredWattDays = batteryStored,
             BatteryCapacityWattDays = batteryCapacity,
             BatteryChargeEfficiency = batteryCapacity > 0f ? weightedEfficiency / batteryCapacity : 0.5f,
@@ -133,36 +147,46 @@ public static class PowerNetSnapshotMapper
     }
 
     private static SolarForecastSample[] BuildSolarForecast(Map map, float solarMaxEffectiveWatts,
-        GameCondition? eclipse, int now)
+        int now, List<GameCondition> activeConditions)
     {
         if (solarMaxEffectiveWatts <= 0f)
         {
             return Array.Empty<SolarForecastSample>();
         }
 
-        float skyScale = 1f;
-        if (map.gameConditionManager.IsAlwaysDarkOutside)
+        Span<float> glow = stackalloc float[(int)PowerGridEvaluator.HoursPerDay];
+        const int sampleInterval = PowerGridEvaluator.TicksPerHour;
+        const int firstSampleOffset = sampleInterval / 2;
+        for (int index = 0; index < glow.Length; index++)
         {
-            skyScale = 0f;
-        }
-        else if (eclipse is null)
-        {
-            float curSunGlow = GenCelestial.CurCelestialSunGlow(map);
-            if (curSunGlow > 0.01f)
-            {
-                skyScale = Math.Clamp(map.skyManager.CurSkyGlow / curSunGlow, 0f, 1f);
-            }
+            glow[index] = GenCelestial.CelestialSunGlow(map, now + firstSampleOffset + index * sampleInterval);
         }
 
-        var forecast = new SolarForecastSample[(int)PowerGridEvaluator.HoursPerDay];
+        activeConditions.Clear();
+        map.gameConditionManager.GetAllGameConditionsAffectingMap(map, activeConditions);
+        foreach (GameCondition condition in activeConditions)
+        {
+            // Live causers such as sun blockers refresh their finite conditions.
+            int ticksLeft = condition.Permanent || condition.conditionCauser is { Destroyed: false }
+                ? int.MaxValue
+                : condition.TicksLeft;
+            if (ticksLeft <= firstSampleOffset || condition.SkyTarget(map) is not { } target)
+            {
+                continue;
+            }
+
+            float lerpFactor = condition.SkyTargetLerpFactor(map);
+            for (int index = 0; index < glow.Length && firstSampleOffset + index * sampleInterval < ticksLeft; index++)
+            {
+                glow[index] = Mathf.Lerp(glow[index], Mathf.Min(glow[index], target.glow), lerpFactor);
+            }
+        }
+        activeConditions.Clear();
+
+        var forecast = new SolarForecastSample[glow.Length];
         for (int index = 0; index < forecast.Length; index++)
         {
-            int offsetTicks = index * PowerGridEvaluator.TicksPerHour + PowerGridEvaluator.TicksPerHour / 2;
-            bool eclipsed = eclipse is not null && (eclipse.Permanent || offsetTicks < eclipse.TicksLeft);
-            float output = eclipsed || skyScale == 0f
-                ? 0f
-                : solarMaxEffectiveWatts * GenCelestial.CelestialSunGlow(map, now + offsetTicks) * skyScale;
-            forecast[index] = new SolarForecastSample(index + 1, output);
+            forecast[index] = new SolarForecastSample(index + 1, solarMaxEffectiveWatts * glow[index]);
         }
 
         return forecast;

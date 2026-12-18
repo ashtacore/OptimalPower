@@ -16,6 +16,7 @@ public sealed class OptimalPowerMapComponent : MapComponent
     private readonly Dictionary<int, GeneratorDecision> latestDecisionByThingId = new();
     private readonly Dictionary<int, string> latestGridSummaryByThingId = new();
     private readonly Dictionary<int, CompFlickable> flickablesByThingId = new();
+    private readonly List<GameCondition> activeConditions = new();
     private readonly HashSet<PowerNet> liveNets = new();
     private readonly Func<int, bool> isAutoManageEnabled;
     private readonly Func<int, bool> isManualOverrideActive;
@@ -100,7 +101,7 @@ public sealed class OptimalPowerMapComponent : MapComponent
             liveNets.Add(net);
             float? smoothedWind = smoothedWindByNet.TryGetValue(net, out float previousWind) ? previousWind : null;
             var snapshot = PowerNetSnapshotMapper.BuildSnapshot(map, net, config, smoothedWind, isAutoManageEnabled,
-                isManualOverrideActive, getLastToggleTick, flickablesByThingId);
+                isManualOverrideActive, getLastToggleTick, activeConditions, flickablesByThingId);
             var decision = PowerGridEvaluator.Evaluate(snapshot, config);
             smoothedWindByNet[net] = decision.NewSmoothedWindWatts;
 
