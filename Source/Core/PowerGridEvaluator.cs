@@ -8,6 +8,7 @@ public static class PowerGridEvaluator
 {
     public const int TicksPerHour = 2500;
     public const float HoursPerDay = 24f;
+    internal const string HoldingCurrentRequest = "Holding current request";
     private const int ExactSelectionLimit = 16;
 
     public static PowerGridDecision Evaluate(PowerNetSnapshot snapshot, PowerControlConfig rawConfig)
@@ -42,7 +43,7 @@ public static class PowerGridEvaluator
                 (true, _, _) => flareStatus,
                 (_, true, _) => "Manual override",
                 (_, _, false) => "Auto-manage off",
-                _ => "Holding current request"
+                _ => HoldingCurrentRequest
             };
             decisions[index] = new GeneratorDecision(generator.ThingId, shouldManage, generator.WantSwitchOn,
                 ShouldChange: false, HeldByCooldown: false, Reason: reason);
@@ -163,7 +164,8 @@ public static class PowerGridEvaluator
 
         return allowShutdown
             ? Finish(GridDecisionReason.SurplusMet, "No excess generators to shut down")
-            : Finish(GridDecisionReason.BatteryHysteresisHold, "Battery charge between thresholds");
+            : Finish(GridDecisionReason.BatteryHysteresisHold,
+                $"Batteries {chargePct:0%} between {config.BatteryTurnOnPct:0%} and {config.BatteryTurnOffPct:0%}");
 
         PowerGridDecision Finish(GridDecisionReason reason, string status)
             => new(smoothedWind, reason, status, decisions);
