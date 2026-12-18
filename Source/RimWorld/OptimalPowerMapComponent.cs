@@ -44,6 +44,8 @@ public sealed class OptimalPowerMapComponent : MapComponent
         {
             disabledAutoManageIds.Add(thingId);
         }
+
+        latestDecisionByThingId.Remove(thingId);
     }
 
     public bool IsManualOverrideActive(int thingId) => manualOverrideIds.Contains(thingId);
@@ -58,7 +60,11 @@ public sealed class OptimalPowerMapComponent : MapComponent
         {
             manualOverrideIds.Remove(thingId);
         }
+
+        latestDecisionByThingId.Remove(thingId);
     }
+
+    public void ClearCooldown(int thingId) => lastToggleTickByThingId.Remove(thingId);
 
     public bool TryGetLatestDecision(int thingId, [NotNullWhen(true)] out GeneratorDecision? decision)
         => latestDecisionByThingId.TryGetValue(thingId, out decision);
