@@ -3,6 +3,11 @@ using System.Collections.Generic;
 
 namespace OptimalPower.Core;
 
+/// <summary>Represents projected solar output over the interval (previous HoursAhead, HoursAhead].</summary>
+/// <param name="HoursAhead">The positive interval end, measured in hours from the snapshot.</param>
+/// <param name="ProjectedSolarWatts">
+/// The average output in watts over the interval, or a representative estimate such as the midpoint or endpoint output.
+/// </param>
 public readonly record struct SolarForecastSample(float HoursAhead, float ProjectedSolarWatts);
 
 public sealed record ManagedGeneratorSnapshot
@@ -27,6 +32,12 @@ public sealed record PowerNetSnapshot
     public float CurrentSolarWatts { get; init; }
     public float CurrentWindWatts { get; init; }
     public float? SmoothedWindWatts { get; init; }
+    /// <summary>
+    /// Samples in ascending order of positive <see cref="SolarForecastSample.HoursAhead"/>.
+    /// The first interval starts at hour zero. For example, use hourly intervals through the next sunrise or 24 hours.
+    /// The evaluator's MinimumLeadSolar calculation takes the minimum projected output among intervals ending at
+    /// or before <see cref="PowerControlConfig.SunsetLeadHours"/>.
+    /// </summary>
     public IReadOnlyList<SolarForecastSample> SolarForecast { get; init; } = [];
     public bool HasBatteries { get; init; }
     public float BatteryStoredWattDays { get; init; }

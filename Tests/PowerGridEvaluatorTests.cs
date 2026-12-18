@@ -53,6 +53,37 @@ internal static class PowerGridEvaluatorTests
         Equal("2,8", ChangedIds(Evaluate(snapshot)), "Cheapest two requests satisfy demand, with ascending ID on a tie");
     }
 
+    internal static void StartupMinimizesGeneratorCountWithMixedRatings()
+    {
+        var snapshot = BatteryGrid(30f) with
+        {
+            DemandWatts = 800f,
+            Generators = [Generator(1, false) with { RatedOutputWatts = 500f },
+                Generator(2, false) with { RatedOutputWatts = 500f }, Generator(3, false)]
+        };
+        Equal("3", ChangedIds(Evaluate(snapshot)), "One 1,000 W generator covers the buffered deficit");
+
+        snapshot = snapshot with
+        {
+            DemandWatts = 1300f,
+            Generators = [Generator(1, false, 5f) with { RatedOutputWatts = 1200f },
+                Generator(2, false, 1f) with { RatedOutputWatts = 900f },
+                Generator(3, false, 2f) with { RatedOutputWatts = 600f }]
+        };
+        Equal("2,3", ChangedIds(Evaluate(snapshot)), "Among feasible pairs, the lowest total priority score wins");
+    }
+
+    internal static void ShutdownMinimizesGeneratorCountWithMixedRatings()
+    {
+        var snapshot = BatteryGrid(80f) with
+        {
+            DemandWatts = 800f,
+            Generators = [Generator(1, true) with { RatedOutputWatts = 500f },
+                Generator(2, true) with { RatedOutputWatts = 500f }, Generator(3, true)]
+        };
+        Equal("1,2", ChangedIds(Evaluate(snapshot)), "The single 1,000 W generator stays requested on");
+    }
+
     internal static void SmartForecastStartsOnlyWhenReserveIsThreatened()
     {
         var snapshot = SunsetGrid(90f);
@@ -63,7 +94,7 @@ internal static class PowerGridEvaluatorTests
         var outsideLead = snapshot with
         {
             BatteryStoredWattDays = 550f,
-            SolarForecast = [new(12f, 0f), new(3f, 0f), new(1f, 1200f)]
+            SolarForecast = [new(1f, 1200f), new(3f, 0f), new(12f, 0f)]
         };
         AssertRequest(Evaluate(outsideLead), false, false, GridDecisionReason.SurplusMet);
     }
@@ -72,11 +103,35 @@ internal static class PowerGridEvaluatorTests
         => AssertRequest(Evaluate(SunsetGrid(90f), NightStrategy.AlwaysOnAtNight),
             true, true, GridDecisionReason.AlwaysOnAtNightDeficit);
 
+    internal static void NightForecastShedsExcessCapacityWhenCharged()
+    {
+        var snapshot = BatteryGrid(90f) with
+        {
+            DemandWatts = 1200f,
+            SolarForecast = [new(2f, 0f)],
+            Generators = [Generator(50, true, 2f), Generator(10, true, 1f),
+                Generator(40, true, 3f), Generator(20, true, 2f)]
+        };
+        var result = Evaluate(snapshot, NightStrategy.AlwaysOnAtNight);
+        Equal(GridDecisionReason.SurplusShuttingDown, result.GridReason, "Excess capacity can be shed at night");
+        Equal("40,50", ChangedIds(result), "The two preferred generators cover the night deficit");
+
+        result = Evaluate(snapshot with
+        {
+            CurrentTick = 1100,
+            Generators = [Generator(50, true, 2f), Generator(10, true, 1f),
+                Generator(40, true, 3f) with { LastToggleTick = 1000 }, Generator(20, true, 2f)]
+        }, NightStrategy.AlwaysOnAtNight);
+        Equal("20,50", ChangedIds(result), "Only one additional generator is needed while generator 40 cools down");
+        Equal(true, result.GeneratorDecisions.Single(decision => decision.ThingId == 40).HeldByCooldown,
+            "The cooldown holds generator 40 on");
+    }
+
     internal static void SmartForecastAccountsForBatteryChargeEfficiency()
     {
         var snapshot = SunsetGrid(50f) with
         {
-            SolarForecast = [new(6.5f, 0f), new(1f, 3400f), new(2f, 0f)]
+            SolarForecast = [new(1f, 3400f), new(2f, 0f), new(6.5f, 0f)]
         };
         AssertRequest(Evaluate(snapshot), true, true, GridDecisionReason.SunsetForecastDeficit);
         AssertRequest(Evaluate(snapshot with { BatteryChargeEfficiency = 1f }),
@@ -127,8 +182,39 @@ internal static class PowerGridEvaluatorTests
         var result = Evaluate(snapshot);
         AssertRequest(result, false, false, GridDecisionReason.SunsetForecastDeficit);
         Equal(true, result.GeneratorDecisions.Single().HeldByCooldown, "Forecast alone respects cooldown");
-        AssertRequest(Evaluate(snapshot with { CurrentSolarWatts = 900f }),
-            true, true, GridDecisionReason.SunsetForecastDeficit);
+
+        foreach (var (strategy, reason) in new[]
+        {
+            (NightStrategy.SmartForecast, GridDecisionReason.SunsetForecastDeficit),
+            (NightStrategy.AlwaysOnAtNight, GridDecisionReason.AlwaysOnAtNightDeficit)
+        })
+        {
+            result = Evaluate(snapshot with { CurrentSolarWatts = 999f }, strategy);
+            AssertRequest(result, false, false, reason);
+            Equal(true, result.GeneratorDecisions.Single().HeldByCooldown,
+                "A 1 W deficit cannot drain the available reserve headroom during cooldown");
+
+            var reserveAtRisk = snapshot with { CurrentSolarWatts = 0f, BatteryStoredWattDays = 360f };
+            AssertRequest(Evaluate(reserveAtRisk, strategy), true, true, reason);
+            AssertRequest(Evaluate(reserveAtRisk with { CurrentTick = 4749 }, strategy), false, false, reason);
+            AssertRequest(Evaluate(snapshot with { CurrentSolarWatts = 999f, BatteryStoredWattDays = 350f }, strategy),
+                true, true, GridDecisionReason.BatteryBelowTurnOn);
+        }
+    }
+
+    internal static void LowBatteryStillPreStartsForSunset()
+    {
+        var snapshot = BatteryGrid(35f) with
+        {
+            CurrentSolarWatts = 1400f,
+            SolarForecast = [new(2f, 0f)]
+        };
+        AssertRequest(Evaluate(snapshot, NightStrategy.SmartForecast),
+            true, true, GridDecisionReason.BatteryBelowTurnOn);
+        AssertRequest(Evaluate(snapshot, NightStrategy.AlwaysOnAtNight),
+            true, true, GridDecisionReason.BatteryBelowTurnOn);
+        AssertRequest(Evaluate(snapshot, NightStrategy.BatteryThresholdOnly),
+            false, false, GridDecisionReason.BatteryBelowTurnOn);
     }
 
     internal static void LowBatteryBypassesStartupCooldown()
@@ -176,6 +262,31 @@ internal static class PowerGridEvaluatorTests
             false, false, GridDecisionReason.SurplusMet);
         AssertRequest(Evaluate(snapshot, NightStrategy.BatteryThresholdOnly),
             false, false, GridDecisionReason.SurplusMet);
+    }
+
+    internal static void FallingWindOnBatterylessGridKeepsRunningGenerator()
+    {
+        var snapshot = new PowerNetSnapshot
+        {
+            DemandWatts = 1000f,
+            CurrentWindWatts = 0f,
+            SmoothedWindWatts = 1600f,
+            Generators = [Generator(1, true)]
+        };
+        AssertRequest(Evaluate(snapshot), true, false, GridDecisionReason.SurplusMet);
+    }
+
+    internal static void FallingWindOnBatterylessGridStartsIdleGeneratorImmediately()
+    {
+        var snapshot = new PowerNetSnapshot
+        {
+            DemandWatts = 1000f,
+            CurrentWindWatts = 0f,
+            SmoothedWindWatts = 1600f,
+            CurrentTick = 1100,
+            Generators = [Generator(1, false) with { LastToggleTick = 1000 }]
+        };
+        AssertRequest(Evaluate(snapshot), true, true, GridDecisionReason.NoBatteryDeficit);
     }
 
     internal static void EclipseStartsGeneratorsImmediately()
@@ -254,7 +365,7 @@ internal static class PowerGridEvaluatorTests
     private static PowerNetSnapshot SunsetGrid(float percent) => BatteryGrid(percent) with
     {
         CurrentSolarWatts = 1200f,
-        SolarForecast = [new(12f, 0f), new(1f, 1200f), new(2f, 0f)]
+        SolarForecast = [new(1f, 1200f), new(2f, 0f), new(12f, 0f)]
     };
 
     private static ManagedGeneratorSnapshot Generator(int id, bool on, float priority = 0f) => new()

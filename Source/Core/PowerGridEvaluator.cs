@@ -8,19 +8,22 @@ public static class PowerGridEvaluator
 {
     public const int TicksPerHour = 2500;
     public const float HoursPerDay = 24f;
+    private const int ExactSelectionLimit = 16;
 
     public static PowerGridDecision Evaluate(PowerNetSnapshot snapshot, PowerControlConfig rawConfig)
     {
         PowerControlConfig config = rawConfig.Normalized();
         float rawWind = NonNegative(snapshot.CurrentWindWatts);
         float alpha = config.WindSmoothingAlpha;
-        float wind = snapshot.SmoothedWindWatts is float previousWind && float.IsFinite(previousWind)
+        float smoothedWind = snapshot.SmoothedWindWatts is float previousWind && float.IsFinite(previousWind)
             ? (float)Math.Max(0d, (double)alpha * rawWind + (1d - alpha) * previousWind)
             : rawWind;
         float demand = NonNegative(snapshot.DemandWatts);
         float solar = NonNegative(snapshot.CurrentSolarWatts);
-        double steadySupply = (double)NonNegative(snapshot.BaseloadWatts) + wind;
-        double currentSupply = steadySupply + solar;
+        double baseload = NonNegative(snapshot.BaseloadWatts);
+        double steadySupply = baseload + smoothedWind;
+        double actualNonManagedWatts = baseload + solar + rawWind;
+        double smoothedNonManagedWatts = steadySupply + solar;
         double bufferedDemand = (double)demand + config.SurplusBufferWatts;
         int cooldownTicks = (int)MathF.Round(config.CooldownHours * TicksPerHour);
 
@@ -64,154 +67,312 @@ public static class PowerGridEvaluator
             return Finish(GridDecisionReason.NoManagedGenerators, "No managed generators");
         }
 
-        bool currentDeficit = currentSupply + activeWantedWatts < demand;
+        double currentNetDeficit = demand - actualNonManagedWatts - activeWantedWatts;
         float capacity = NonNegative(snapshot.BatteryCapacityWattDays);
-        if (!snapshot.HasBatteries || capacity == 0f)
-        {
-            if (currentDeficit)
-            {
-                return Start(GridDecisionReason.NoBatteryDeficit, "Power deficit on a grid without batteries",
-                    bufferedDemand - currentSupply, bypassCooldown: true);
-            }
-
-            if (config.NightStrategy != NightStrategy.BatteryThresholdOnly &&
-                MinimumLeadSolar(snapshot.SolarForecast, config.SunsetLeadHours) is float leadSolar &&
-                steadySupply + leadSolar < bufferedDemand)
-            {
-                return Start(GridDecisionReason.NoBatteryDeficit, "Power deficit predicted on a grid without batteries",
-                    bufferedDemand - (steadySupply + leadSolar));
-            }
-
-            return ShutDown("Surplus power", currentSupply + activeWantedWatts > bufferedDemand);
-        }
-
+        bool hasBatteries = snapshot.HasBatteries && capacity > 0f;
         float chargePct = float.IsFinite(snapshot.BatteryStoredWattDays) ? snapshot.BatteryChargePct : 0f;
-        if (chargePct <= config.BatteryTurnOnPct)
-        {
-            GridDecisionReason reason = chargePct <= 0.15f
-                ? GridDecisionReason.EmergencyLowBattery
-                : GridDecisionReason.BatteryBelowTurnOn;
-            return Start(reason, $"Batteries {chargePct:0%} <= {config.BatteryTurnOnPct:0%}",
-                bufferedDemand - currentSupply, bypassCooldown: true);
-        }
+        bool lowBattery = hasBatteries && chargePct <= config.BatteryTurnOnPct;
+        bool eclipseDeficit = hasBatteries && snapshot.IsEclipseActive && actualNonManagedWatts < demand;
+        bool allowShutdown = !hasBatteries || chargePct >= config.BatteryTurnOffPct;
+        double shutdownRequiredWatts = bufferedDemand - Math.Min(actualNonManagedWatts, smoothedNonManagedWatts);
 
-        if (snapshot.IsEclipseActive && currentSupply < demand)
-        {
-            return Start(GridDecisionReason.EclipseDeficit, "Eclipse deficit",
-                bufferedDemand - currentSupply, bypassCooldown: true);
-        }
-
+        GridDecisionReason? startReason = null;
+        string startStatus = "";
+        double forecastRequiredWatts = 0d;
         if (config.NightStrategy != NightStrategy.BatteryThresholdOnly)
         {
-            float leadSolar = MinimumLeadSolar(snapshot.SolarForecast, config.SunsetLeadHours) ?? solar;
+            float? minimumLeadSolar = MinimumLeadSolar(snapshot.SolarForecast, config.SunsetLeadHours);
+            float leadSolar = minimumLeadSolar ?? solar;
             double leadSupply = steadySupply + leadSolar;
-            if (config.NightStrategy == NightStrategy.SmartForecast &&
-                (leadSupply < demand || currentSupply < demand) &&
+            if (!hasBatteries)
+            {
+                if (minimumLeadSolar.HasValue && leadSupply < bufferedDemand)
+                {
+                    forecastRequiredWatts = bufferedDemand - leadSupply;
+                    startReason = GridDecisionReason.NoBatteryDeficit;
+                    startStatus = "Power deficit predicted on a grid without batteries";
+                }
+            }
+            else if (config.NightStrategy == NightStrategy.SmartForecast &&
+                (leadSupply < demand || actualNonManagedWatts < demand) &&
                 ForecastReachesReserve(snapshot, config.BatteryTurnOnPct, capacity, steadySupply - demand))
             {
-                return Start(GridDecisionReason.SunsetForecastDeficit, "Night deficit predicted",
-                    demand - leadSupply, bypassCooldown: currentDeficit);
+                forecastRequiredWatts = demand - leadSupply;
+                startReason = GridDecisionReason.SunsetForecastDeficit;
+                startStatus = "Night deficit predicted";
             }
-
-            if (config.NightStrategy == NightStrategy.AlwaysOnAtNight && leadSupply < demand &&
+            else if (config.NightStrategy == NightStrategy.AlwaysOnAtNight && leadSupply < demand &&
                 (leadSolar < solar || leadSolar <= 1f || solar <= 1f))
             {
-                return Start(GridDecisionReason.AlwaysOnAtNightDeficit, "Nightfall power deficit",
-                    demand - leadSupply);
+                forecastRequiredWatts = demand - leadSupply;
+                startReason = GridDecisionReason.AlwaysOnAtNightDeficit;
+                startStatus = "Nightfall power deficit";
             }
         }
 
-        if (chargePct >= config.BatteryTurnOffPct)
+        bool immediateBrownout = !hasBatteries && currentNetDeficit > 0d;
+        if (immediateBrownout)
         {
-            return ShutDown($"Surplus + batteries {chargePct:0%} >= {config.BatteryTurnOffPct:0%}", allowShutdown: true);
+            startReason = GridDecisionReason.NoBatteryDeficit;
+            startStatus = "Power deficit on a grid without batteries";
+        }
+        else if (lowBattery)
+        {
+            startReason = chargePct <= 0.15f
+                ? GridDecisionReason.EmergencyLowBattery
+                : GridDecisionReason.BatteryBelowTurnOn;
+            startStatus = $"Batteries {chargePct:0%} <= {config.BatteryTurnOnPct:0%}";
+        }
+        else if (eclipseDeficit)
+        {
+            startReason = GridDecisionReason.EclipseDeficit;
+            startStatus = "Eclipse deficit";
         }
 
-        return Finish(GridDecisionReason.BatteryHysteresisHold, "Battery charge between thresholds");
-
-        PowerGridDecision Finish(GridDecisionReason reason, string status) => new(wind, reason, status, decisions);
-
-        PowerGridDecision Start(GridDecisionReason reason, string status, double requiredWatts,
-            bool bypassCooldown = false)
+        double currentRequiredWatts = allowShutdown && !immediateBrownout && !eclipseDeficit
+            ? shutdownRequiredWatts
+            : (immediateBrownout || lowBattery || eclipseDeficit ? bufferedDemand : demand) - actualNonManagedWatts;
+        double requiredWatts = Math.Max(currentRequiredWatts, forecastRequiredWatts);
+        if (activeWantedWatts < requiredWatts && startReason is GridDecisionReason startupReason)
         {
-            if (activeWantedWatts < requiredWatts)
+            Start(requiredWatts - activeWantedWatts);
+            return Finish(startupReason, startStatus);
+        }
+
+        double shutdownTargetWatts = Math.Max(requiredWatts, shutdownRequiredWatts);
+        if (allowShutdown && activeWantedWatts >= shutdownTargetWatts)
+        {
+            string shutdownStatus = hasBatteries
+                ? $"Surplus + batteries {chargePct:0%} >= {config.BatteryTurnOffPct:0%}"
+                : "Surplus power";
+            if (ShutDown(shutdownTargetWatts, shutdownStatus))
             {
-                var candidates = Enumerable.Range(0, generators.Length)
-                    .Where(index => decisions[index].ShouldManage && !generators[index].WantSwitchOn)
-                    .OrderBy(index => generators[index].PriorityScore);
-                foreach (int index in candidates)
+                return Finish(GridDecisionReason.SurplusShuttingDown, shutdownStatus);
+            }
+        }
+
+        if (startReason is GridDecisionReason holdReason)
+        {
+            return Finish(holdReason, startStatus);
+        }
+
+        return allowShutdown
+            ? Finish(GridDecisionReason.SurplusMet, "No excess generators to shut down")
+            : Finish(GridDecisionReason.BatteryHysteresisHold, "Battery charge between thresholds");
+
+        PowerGridDecision Finish(GridDecisionReason reason, string status)
+            => new(smoothedWind, reason, status, decisions);
+
+        void Start(double shortfall)
+        {
+            var candidates = new List<GeneratorCandidate>();
+            List<int>? cooling = null;
+            double reserveHeadroom = Math.Min(NonNegative(snapshot.BatteryStoredWattDays), capacity)
+                - (double)capacity * config.BatteryTurnOnPct;
+            for (int index = 0; index < generators.Length; index++)
+            {
+                ManagedGeneratorSnapshot generator = generators[index];
+                float output = NonNegative(generator.RatedOutputWatts);
+                if (!decisions[index].ShouldManage || generator.WantSwitchOn || output == 0f)
                 {
-                    ManagedGeneratorSnapshot generator = generators[index];
-                    float output = NonNegative(generator.RatedOutputWatts);
-                    if (output == 0f || !RequestChange(index, true, status, bypassCooldown))
+                    continue;
+                }
+
+                int remainingTicks = RemainingCooldownTicks(generator, snapshot.CurrentTick, cooldownTicks);
+                if (remainingTicks > 0)
+                {
+                    // Stored energy is measured in watt-days.
+                    double cooldownDrain = currentNetDeficit * remainingTicks / (TicksPerHour * (double)HoursPerDay);
+                    bool bypassCooldown = hasBatteries
+                        ? lowBattery || snapshot.IsEclipseActive ||
+                            (currentNetDeficit > 0d && cooldownDrain >= reserveHeadroom)
+                        : immediateBrownout;
+                    if (!bypassCooldown)
                     {
+                        (cooling ??= []).Add(index);
                         continue;
                     }
-
-                    activeWantedWatts += output;
-                    if (activeWantedWatts >= requiredWatts)
-                    {
-                        break;
-                    }
                 }
+
+                candidates.Add(new(index, candidates.Count, output, Priority(generator)));
             }
 
-            return Finish(reason, status);
-        }
-
-        PowerGridDecision ShutDown(string status, bool allowShutdown)
-        {
-            bool changed = false;
-            if (allowShutdown && currentSupply + activeWantedWatts >= bufferedDemand)
+            int count = SelectGenerators(candidates, shortfall);
+            for (int index = 0; index < count; index++)
             {
-                var candidates = Enumerable.Range(0, generators.Length)
-                    .Where(index => decisions[index].ShouldManage && generators[index].WantSwitchOn)
-                    .OrderByDescending(index => generators[index].PriorityScore)
-                    .ThenByDescending(index => generators[index].ThingId);
-                foreach (int index in candidates)
+                RequestChange(candidates[index].Index, true, startStatus);
+                shortfall -= candidates[index].Watts;
+            }
+
+            // A cooling generator is only needed if the eligible starts leave a shortfall.
+            if (shortfall > 0d && cooling is not null)
+            {
+                foreach (int index in cooling)
                 {
-                    float output = NonNegative(generators[index].RatedOutputWatts);
-                    if (currentSupply + (activeWantedWatts - output) >= bufferedDemand &&
-                        RequestChange(index, false, status, bypassCooldown: false))
-                    {
-                        activeWantedWatts -= output;
-                        changed = true;
-                    }
+                    HoldByCooldown(index);
                 }
             }
-
-            return changed
-                ? Finish(GridDecisionReason.SurplusShuttingDown, status)
-                : Finish(GridDecisionReason.SurplusMet, "No excess generators to shut down");
         }
 
-        bool RequestChange(int index, bool desiredOn, string reason, bool bypassCooldown)
+        bool ShutDown(double targetWatts, string status)
         {
-            if (!bypassCooldown && IsOnCooldown(generators[index], snapshot.CurrentTick, cooldownTicks))
+            var candidates = new List<GeneratorCandidate>();
+            double fixedWatts = 0d;
+            for (int index = 0; index < generators.Length; index++)
             {
-                decisions[index] = decisions[index] with { HeldByCooldown = true, Reason = "Cooldown active" };
-                return false;
+                ManagedGeneratorSnapshot generator = generators[index];
+                if (!decisions[index].ShouldManage || !generator.WantSwitchOn)
+                {
+                    continue;
+                }
+
+                float output = NonNegative(generator.RatedOutputWatts);
+                if (RemainingCooldownTicks(generator, snapshot.CurrentTick, cooldownTicks) > 0)
+                {
+                    fixedWatts += output;
+                    if (activeWantedWatts - output >= targetWatts)
+                    {
+                        HoldByCooldown(index);
+                    }
+
+                    continue;
+                }
+
+                candidates.Add(new(index, candidates.Count, output, Priority(generator)));
             }
 
+            int keepCount = SelectGenerators(candidates, targetWatts - fixedWatts);
+            for (int index = keepCount; index < candidates.Count; index++)
+            {
+                RequestChange(candidates[index].Index, false, status);
+            }
+
+            return keepCount < candidates.Count;
+        }
+
+        void HoldByCooldown(int index)
+        {
+            decisions[index] = decisions[index] with { HeldByCooldown = true, Reason = "Cooldown active" };
+        }
+
+        void RequestChange(int index, bool desiredOn, string reason)
+        {
             decisions[index] = decisions[index] with
             {
                 DesiredSwitchOn = desiredOn,
                 ShouldChange = true,
                 Reason = reason
             };
-            return true;
         }
     }
 
-    private static bool IsOnCooldown(ManagedGeneratorSnapshot generator, int currentTick, int cooldownTicks)
-        => generator.LastToggleTick != int.MinValue && currentTick >= generator.LastToggleTick &&
-            (long)currentTick - generator.LastToggleTick < cooldownTicks;
+    private readonly record struct GeneratorCandidate(int Index, int IdOrder, float Watts, float Priority);
+
+    private static float Priority(ManagedGeneratorSnapshot generator)
+        => float.IsFinite(generator.PriorityScore) ? generator.PriorityScore : 0f;
+
+    // Moves the selected generators to the front and returns their count.
+    private static int SelectGenerators(List<GeneratorCandidate> candidates, double requiredWatts)
+    {
+        if (requiredWatts <= 0d || candidates.Count == 0)
+        {
+            return 0;
+        }
+
+        candidates.Sort(static (left, right) =>
+        {
+            int wattsOrder = right.Watts.CompareTo(left.Watts);
+            if (wattsOrder != 0)
+            {
+                return wattsOrder;
+            }
+
+            int priorityOrder = left.Priority.CompareTo(right.Priority);
+            return priorityOrder != 0 ? priorityOrder : left.IdOrder.CompareTo(right.IdOrder);
+        });
+
+        // The largest outputs establish the minimum feasible count.
+        int count = 0;
+        double watts = 0d;
+        while (count < candidates.Count && watts < requiredWatts)
+        {
+            watts += candidates[count++].Watts;
+        }
+
+        if (candidates.Count > ExactSelectionLimit || count == candidates.Count ||
+            candidates[0].Watts == candidates[^1].Watts)
+        {
+            return count;
+        }
+
+        double bestPriority = 0d;
+        uint bestMask = 0;
+        for (int index = 0; index < count; index++)
+        {
+            bestPriority += candidates[index].Priority;
+            bestMask |= IdBit(candidates[index]);
+        }
+        Search(0, count, 0d, 0d, 0);
+
+        int selected = 0;
+        for (int index = 0; index < candidates.Count; index++)
+        {
+            if ((bestMask & IdBit(candidates[index])) != 0)
+            {
+                (candidates[selected], candidates[index]) = (candidates[index], candidates[selected]);
+                selected++;
+            }
+        }
+
+        return selected;
+
+        // Higher bits represent lower ThingIds, so the larger mask wins a priority tie.
+        static uint IdBit(GeneratorCandidate candidate) => 1u << (ExactSelectionLimit - 1 - candidate.IdOrder);
+
+        void Search(int index, int remaining, double selectedWatts, double priority, uint mask)
+        {
+            if (remaining == 0)
+            {
+                if (selectedWatts >= requiredWatts &&
+                    (priority < bestPriority || (priority == bestPriority && mask > bestMask)))
+                {
+                    bestPriority = priority;
+                    bestMask = mask;
+                }
+
+                return;
+            }
+
+            if (index + remaining > candidates.Count ||
+                selectedWatts + (double)candidates[index].Watts * remaining < requiredWatts)
+            {
+                return;
+            }
+
+            GeneratorCandidate candidate = candidates[index];
+            Search(index + 1, remaining - 1, selectedWatts + candidate.Watts,
+                priority + candidate.Priority, mask | IdBit(candidate));
+            Search(index + 1, remaining, selectedWatts, priority, mask);
+        }
+    }
+
+    private static int RemainingCooldownTicks(ManagedGeneratorSnapshot generator, int currentTick, int cooldownTicks)
+    {
+        if (generator.LastToggleTick == int.MinValue || currentTick < generator.LastToggleTick)
+        {
+            return 0;
+        }
+
+        return (int)Math.Max(0L, cooldownTicks - ((long)currentTick - generator.LastToggleTick));
+    }
+
 
     private static float? MinimumLeadSolar(IReadOnlyList<SolarForecastSample> forecast, float leadHours)
     {
         float minimum = float.PositiveInfinity;
         foreach (SolarForecastSample sample in forecast)
         {
-            if (sample.HoursAhead >= 0f && sample.HoursAhead <= leadHours)
+            if (sample.HoursAhead > 0f && sample.HoursAhead <= leadHours)
             {
                 minimum = MathF.Min(minimum, NonNegative(sample.ProjectedSolarWatts));
             }
