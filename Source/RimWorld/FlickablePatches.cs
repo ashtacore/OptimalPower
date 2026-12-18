@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using HarmonyLib;
-using OptimalPower.Core;
 using RimWorld;
 using Verse;
 
@@ -122,14 +121,7 @@ internal static class FlickablePatches
 
         if (mapComponent.TryGetLatestDecision(thingId, out var decision))
         {
-            string reason = decision.Reason;
-            if (reason == PowerGridEvaluator.HoldingCurrentRequest &&
-                mapComponent.TryGetLatestGridSummary(thingId, out string? summary))
-            {
-                reason = summary;
-            }
-
-            return $"OptimalPower: Auto — {(decision.DesiredSwitchOn ? "On" : "Off")} ({reason})";
+            return $"OptimalPower: Auto — {(decision.DesiredSwitchOn ? "On" : "Off")} ({decision.Reason})";
         }
 
         return "OptimalPower: Auto (pending evaluation)";

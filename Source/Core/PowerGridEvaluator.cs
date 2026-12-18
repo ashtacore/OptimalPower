@@ -8,7 +8,6 @@ public static class PowerGridEvaluator
 {
     public const int TicksPerHour = 2500;
     public const float HoursPerDay = 24f;
-    internal const string HoldingCurrentRequest = "Holding current request";
     private const int ExactSelectionLimit = 16;
 
     public static PowerGridDecision Evaluate(PowerNetSnapshot snapshot, PowerControlConfig rawConfig)
@@ -43,7 +42,7 @@ public static class PowerGridEvaluator
                 (true, _, _) => flareStatus,
                 (_, true, _) => "Manual override",
                 (_, _, false) => "Auto-manage off",
-                _ => HoldingCurrentRequest
+                _ => "Holding current request"
             };
             decisions[index] = new GeneratorDecision(generator.ThingId, shouldManage, generator.WantSwitchOn,
                 ShouldChange: false, HeldByCooldown: false, Reason: reason);
@@ -162,10 +161,22 @@ public static class PowerGridEvaluator
             return Finish(holdReason, startStatus);
         }
 
-        return allowShutdown
-            ? Finish(GridDecisionReason.SurplusMet, "No excess generators to shut down")
-            : Finish(GridDecisionReason.BatteryHysteresisHold,
-                $"Batteries {chargePct:0%} between {config.BatteryTurnOnPct:0%} and {config.BatteryTurnOffPct:0%}");
+        if (allowShutdown)
+        {
+            return Finish(GridDecisionReason.SurplusMet, "No excess generators to shut down");
+        }
+
+        string hysteresisStatus =
+            $"Batteries {chargePct:0%} between {config.BatteryTurnOnPct:0%} and {config.BatteryTurnOffPct:0%}";
+        for (int index = 0; index < decisions.Length; index++)
+        {
+            if (decisions[index].ShouldManage)
+            {
+                decisions[index] = decisions[index] with { Reason = hysteresisStatus };
+            }
+        }
+
+        return Finish(GridDecisionReason.BatteryHysteresisHold, hysteresisStatus);
 
         PowerGridDecision Finish(GridDecisionReason reason, string status)
             => new(smoothedWind, reason, status, decisions);
