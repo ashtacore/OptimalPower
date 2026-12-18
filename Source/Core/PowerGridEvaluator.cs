@@ -161,9 +161,22 @@ public static class PowerGridEvaluator
             return Finish(holdReason, startStatus);
         }
 
-        return allowShutdown
-            ? Finish(GridDecisionReason.SurplusMet, "No excess generators to shut down")
-            : Finish(GridDecisionReason.BatteryHysteresisHold, "Battery charge between thresholds");
+        if (allowShutdown)
+        {
+            return Finish(GridDecisionReason.SurplusMet, "No excess generators to shut down");
+        }
+
+        string hysteresisStatus =
+            $"Batteries {chargePct:0%} between {config.BatteryTurnOnPct:0%} and {config.BatteryTurnOffPct:0%}";
+        for (int index = 0; index < decisions.Length; index++)
+        {
+            if (decisions[index].ShouldManage)
+            {
+                decisions[index] = decisions[index] with { Reason = hysteresisStatus };
+            }
+        }
+
+        return Finish(GridDecisionReason.BatteryHysteresisHold, hysteresisStatus);
 
         PowerGridDecision Finish(GridDecisionReason reason, string status)
             => new(smoothedWind, reason, status, decisions);

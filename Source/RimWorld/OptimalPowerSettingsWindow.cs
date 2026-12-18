@@ -29,6 +29,7 @@ internal static class OptimalPowerSettingsWindow
             try
             {
                 var listing = new Listing_Standard();
+                listing.maxOneColumn = true;
                 listing.Begin(viewRect);
                 try
                 {
